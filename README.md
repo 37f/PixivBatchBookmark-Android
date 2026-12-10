@@ -1,4 +1,4 @@
-# Pixiv 艺术馆 Android v2.0（v2.0.2）
+# Pixiv 艺术馆 Android v2.0
 
 基于原 **Pixiv 批量收藏工具** 升级而来的 **Pixiv 艺术馆 v2.0**（当前源码版本 `2.0.2` / `versionCode 14`），采用 Jetpack Compose + Liquid Glass + Miuix 界面架构，保留原有独立包名 `com.openai.pixivbatchbookmark.wallpaper`（`minSdk 24`、`targetSdk 35`、`compileSdk 37`）、完整批量收藏队列与恢复引擎以及两张原内置壁纸。
 

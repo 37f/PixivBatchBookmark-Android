@@ -80,6 +80,7 @@ public class MainActivity extends ComponentActivity {
     private Button startBtn;
     private Button pauseBtn;
     private Button stopBtn;
+    private Button cancelCheckBtn;
     private FrameLayout root;
     private FrameLayout taskLayer;
     private View batchRootView;
@@ -144,6 +145,7 @@ public class MainActivity extends ComponentActivity {
         studio = new GalleryComposeHost(this, batchRootView, new StudioUi.Actions() {
             @Override public void login() { showWeb(PIXIV_LOGIN); }
             @Override public void checkLogin() { startLoginCheck(); }
+            @Override public void cancelLoginCheck() { cancelLoginCheckByUser(); }
             @Override public void clearLogin() { clearLoginSession(); }
             @Override public void openPixiv() { showWeb(PIXIV_HOME); }
             @Override public void proxy() { openProxySettings(); }
@@ -171,7 +173,7 @@ public class MainActivity extends ComponentActivity {
                 }
                 if (studio.back()) return;
                 if (running) { studio.batch(); return; }
-                if (checkingLogin) { stopLoginCheck("登录检查已取消"); return; }
+                if (checkingLogin) { cancelLoginCheckByUser(); return; }
                 setEnabled(false);
                 getOnBackPressedDispatcher().onBackPressed();
                 setEnabled(true);
@@ -370,8 +372,20 @@ public class MainActivity extends ComponentActivity {
 
         TextView largeTitle = design.text("批量收藏", 32, "heading", false);
         design.add(page, largeTitle, 4);
+        LinearLayout loginRow = new LinearLayout(this);
+        loginRow.setOrientation(LinearLayout.HORIZONTAL);
+        loginRow.setGravity(Gravity.CENTER_VERTICAL);
         loginStatus = design.text("会话待检查", 13, "muted", false);
-        design.add(page, loginStatus, 6);
+        LinearLayout.LayoutParams statusLp = new LinearLayout.LayoutParams(0, -2, 1f);
+        loginRow.addView(loginStatus, statusLp);
+        cancelCheckBtn = button("中断检查");
+        design.apply(cancelCheckBtn, "danger");
+        cancelCheckBtn.setVisibility(View.GONE);
+        cancelCheckBtn.setOnClickListener(v -> cancelLoginCheckByUser());
+        LinearLayout.LayoutParams cancelLp = new LinearLayout.LayoutParams(-2, -2);
+        cancelLp.leftMargin = dp(8);
+        loginRow.addView(cancelCheckBtn, cancelLp);
+        design.add(page, loginRow, 6);
 
         // Step 1: 作品输入
         LinearLayout editor = section(page, "1 · 作品输入");
@@ -642,25 +656,45 @@ public class MainActivity extends ComponentActivity {
         persistState();
     }
 
+    private void setCheckingLoginState(boolean active) {
+        checkingLogin = active;
+        if (cancelCheckBtn != null) {
+            cancelCheckBtn.setVisibility(active ? View.VISIBLE : View.GONE);
+        }
+        if (studio != null) {
+            studio.checkingLogin(active);
+        }
+    }
+
     private void startLoginCheck() {
         if (operationActive() || fileBusy) return;
         if (taskScript.isEmpty() || taskPortScript.isEmpty()) {
             toast("登录检查程序未加载，请重新安装");
             return;
         }
-        checkingLogin = true;
+        setCheckingLoginState(true);
         setEditingEnabled(false);
         setLoginStatus("登录状态：检查中…");
         appendLog("正在检查 Pixiv 登录会话…");
         beginTask("check", "0", PIXIV_HOME);
     }
 
+    private void cancelLoginCheckByUser() {
+        if (!checkingLogin) return;
+        stopLoginCheck("已手动中断登录检查。", "登录状态：已中断检查");
+        toast("已中断登录检查");
+    }
+
     private void stopLoginCheck(String reason) {
-        checkingLogin = false;
+        stopLoginCheck(reason, "登录状态：未登录或检查失败");
+    }
+
+    private void stopLoginCheck(String reason, String statusText) {
+        setCheckingLoginState(false);
         waitingForResult = false;
         cancelPending();
         setEditingEnabled(true);
-        setLoginStatus("登录状态：未登录或检查失败");
+        setLoginStatus(statusText);
         appendLog(reason);
         persistState();
     }
@@ -1246,7 +1280,7 @@ public class MainActivity extends ComponentActivity {
         closeTaskPort();
         bridgeIo.shutdown();
         if (recovery != null && storageOwner != null) recovery.retireOwner(storageOwner);
-        checkingLogin = false;
+        setCheckingLoginState(false);
         batchCsrf = "";
         gate.cancel();
         handler.removeCallbacksAndMessages(null);
@@ -1314,7 +1348,7 @@ public class MainActivity extends ComponentActivity {
                 if (taskTimeout != null) handler.removeCallbacks(taskTimeout);
 
                 if ("check".equals(kind)) {
-                    checkingLogin = false;
+                    setCheckingLoginState(false);
                     setEditingEnabled(true);
                     try {
                         JSONObject value = new JSONObject(json);

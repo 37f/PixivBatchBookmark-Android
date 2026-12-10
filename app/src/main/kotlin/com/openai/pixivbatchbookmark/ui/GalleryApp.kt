@@ -77,6 +77,7 @@ import kotlinx.coroutines.withContext
 internal class GalleryAppState {
     var selectedTab by mutableIntStateOf(0)
     var loginStatus by mutableStateOf("会话待检查")
+    var checkingLogin by mutableStateOf(false)
     var keyboardVisible by mutableStateOf(false)
     var homeImmersive by mutableStateOf(false)
     var collectionReloadSignal by mutableIntStateOf(0)
@@ -89,6 +90,7 @@ internal fun GalleryApp(
     batchView: View,
     onLogin: () -> Unit,
     onCheckLogin: () -> Unit,
+    onCancelCheckLogin: () -> Unit,
     onClearLogin: () -> Unit,
     onOpenPixiv: () -> Unit,
     onProxy: () -> Unit,
@@ -323,6 +325,7 @@ internal fun GalleryApp(
                         if (state.selectedTab == 3) {
                             SettingsScreen(
                                 loginStatus = state.loginStatus,
+                                checkingLogin = state.checkingLogin,
                                 isDark = isDark,
                                 surfaceStyle = surfaceStyle,
                                 dynamicTint = dynamicTint,
@@ -333,6 +336,7 @@ internal fun GalleryApp(
                                 bottomContentPaddingDp = bottomPaddingDp,
                                 onLogin = onLogin,
                                 onCheckLogin = onCheckLogin,
+                                onCancelCheckLogin = onCancelCheckLogin,
                                 onOpenPixiv = onOpenPixiv,
                                 onClearLogin = {
                                     repository.evictAll()

@@ -33,6 +33,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -46,6 +47,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -821,7 +823,12 @@ private fun ArtworkDetailOverlay(
     }
 
     val pagerState = rememberPagerState(pageCount = { pages.size.coerceAtLeast(1) })
+    var activePageScale by remember(work.id) { mutableFloatStateOf(1f) }
     val dismissY = remember { Animatable(0f) }
+
+    LaunchedEffect(pagerState.currentPage) {
+        activePageScale = 1f
+    }
 
     LaunchedEffect(work.id) {
         launch {
@@ -870,13 +877,19 @@ private fun ArtworkDetailOverlay(
             ) {
                 HorizontalPager(
                     state = pagerState,
+                    beyondViewportPageCount = 1,
+                    userScrollEnabled = activePageScale <= 1.02f,
                     modifier = Modifier.fillMaxSize()
                 ) { pageIdx ->
                     val pageObj = pages.getOrNull(pageIdx)
-                    val targetUrl = pageObj?.originalUrl ?: work.thumbUrl
-                    var hdBitmap by remember(targetUrl) { mutableStateOf(repository.cachedOriginalBitmap(targetUrl)) }
-                    val thumbBitmap = remember(work.thumbUrl) { repository.cachedBitmap(work.thumbUrl) }
-                    LaunchedEffect(targetUrl, pageObj) {
+                    val targetUrl = pageObj?.originalUrl ?: if (pageIdx == 0) work.thumbUrl else ""
+                    var hdBitmap by remember(pageIdx, targetUrl) {
+                        mutableStateOf(if (targetUrl.isNotBlank()) repository.cachedOriginalBitmap(targetUrl) else null)
+                    }
+                    val thumbBitmap = remember(pageIdx, work.thumbUrl) {
+                        if (pageIdx == 0) repository.cachedBitmap(work.thumbUrl) else null
+                    }
+                    LaunchedEffect(pageIdx, targetUrl, pageObj) {
                         if (hdBitmap == null && pageObj != null) {
                             hdBitmap = repository.loadOriginalPreview(pageObj.originalUrl)
                                 ?: repository.loadImage(pageObj.previewUrl, preview = true)
@@ -898,8 +911,10 @@ private fun ArtworkDetailOverlay(
                                     onDoubleTap = {
                                         if (scale > 1.05f) {
                                             scale = 1f; offsetX = 0f; offsetY = 0f
+                                            if (pageIdx == pagerState.currentPage) activePageScale = 1f
                                         } else {
                                             scale = 2.2f
+                                            if (pageIdx == pagerState.currentPage) activePageScale = 2.2f
                                         }
                                     }
                                 )
@@ -907,6 +922,9 @@ private fun ArtworkDetailOverlay(
                             .pointerInput(pageIdx) {
                                 awaitEachGesture {
                                     awaitFirstDown(requireUnconsumed = false)
+                                    var dismissDragging = false
+                                    var totalDx = 0f
+                                    var totalDy = 0f
                                     do {
                                         val event = awaitPointerEvent()
                                         val pointerCount = event.changes.count { it.pressed }
@@ -915,6 +933,7 @@ private fun ArtworkDetailOverlay(
                                         if (pointerCount >= 2 || scale > 1.02f) {
                                             val nextScale = (scale * zoomChange).coerceIn(1f, 3.5f)
                                             scale = nextScale
+                                            if (pageIdx == pagerState.currentPage) activePageScale = nextScale
                                             if (nextScale > 1.02f) {
                                                 val maxX = size.width * (nextScale - 1f) / 2f
                                                 val maxY = size.height * (nextScale - 1f) / 2f
@@ -924,28 +943,24 @@ private fun ArtworkDetailOverlay(
                                             } else {
                                                 offsetX = 0f; offsetY = 0f
                                             }
+                                        } else if (pointerCount == 1) {
+                                            totalDx += panChange.x
+                                            totalDy += panChange.y
+                                            if (!dismissDragging && totalDy > 24f && kotlin.math.abs(totalDy) > kotlin.math.abs(totalDx) * 1.45f) {
+                                                dismissDragging = true
+                                            }
+                                            if (dismissDragging) {
+                                                event.changes.forEach { if (it.pressed) it.consume() }
+                                                scope.launch { dismissY.snapTo((dismissY.value + panChange.y).coerceAtLeast(0f)) }
+                                            }
                                         }
                                     } while (event.changes.any { it.pressed })
-                                }
-                            }
-                            .then(
-                                if (scale <= 1.02f) {
-                                    Modifier.pointerInput(pageIdx) {
-                                        detectVerticalDragGestures(
-                                            onVerticalDrag = { _, dy ->
-                                                scope.launch { dismissY.snapTo((dismissY.value + dy).coerceAtLeast(0f)) }
-                                            },
-                                            onDragEnd = {
-                                                if (dismissY.value > 170f) onClose()
-                                                else scope.launch { dismissY.animateTo(0f, spring(dampingRatio = 0.72f)) }
-                                            },
-                                            onDragCancel = {
-                                                scope.launch { dismissY.animateTo(0f, spring(dampingRatio = 0.72f)) }
-                                            }
-                                        )
+                                    if (dismissDragging) {
+                                        if (dismissY.value > 170f) onClose()
+                                        else scope.launch { dismissY.animateTo(0f, spring(dampingRatio = 0.72f)) }
                                     }
-                                } else Modifier
-                            ),
+                                }
+                            },
                         contentAlignment = Alignment.Center
                     ) {
                         val display = hdBitmap ?: thumbBitmap
@@ -963,6 +978,8 @@ private fun ArtworkDetailOverlay(
                                         translationY = offsetY
                                     }
                             )
+                        } else {
+                            CircularProgressIndicator(color = colors.accent, strokeWidth = 2.5.dp, modifier = Modifier.size(30.dp))
                         }
                     }
                 }

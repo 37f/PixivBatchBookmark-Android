@@ -29,6 +29,7 @@ internal class GalleryComposeHost(
                 batchView = batchView,
                 onLogin = actions::login,
                 onCheckLogin = actions::checkLogin,
+                onCancelCheckLogin = actions::cancelLoginCheck,
                 onClearLogin = actions::clearLogin,
                 onOpenPixiv = actions::openPixiv,
                 onProxy = actions::proxy,
@@ -42,6 +43,7 @@ internal class GalleryComposeHost(
     fun settings() { state.selectedTab = 3 }
     fun collection() { state.selectedTab = 1 }
     fun loginStatus(value: CharSequence) { state.loginStatus = value.toString() }
+    fun checkingLogin(value: Boolean) { state.checkingLogin = value }
     fun selectedTab(): Int = state.selectedTab
     fun isBatchTab(): Boolean = state.selectedTab == 2
     fun restoreTab(index: Int) { if (index in 0..3) state.selectedTab = index }

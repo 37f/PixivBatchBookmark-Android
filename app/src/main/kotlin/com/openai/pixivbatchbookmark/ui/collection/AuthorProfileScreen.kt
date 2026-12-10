@@ -579,6 +579,22 @@ private fun AuthorArtworkCard(
                     modifier = Modifier.fillMaxSize()
                 )
             }
+            val pageCount = candidate.pageCount ?: 1
+            if (pageCount > 1) {
+                Text(
+                    text = "${pageCount}P",
+                    color = Color(0xFFF6F3EE),
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(7.dp)
+                        .clip(RoundedCornerShape(99.dp))
+                        .background(Color(0xBB101014))
+                        .border(0.6.dp, Color(0x44FFFFFF), RoundedCornerShape(99.dp))
+                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                )
+            }
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)

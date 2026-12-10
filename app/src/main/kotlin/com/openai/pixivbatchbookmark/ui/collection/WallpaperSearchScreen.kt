@@ -46,7 +46,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.staggeredgrid.LazyVerticalStaggeredGrid
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridCells
 import androidx.compose.foundation.lazy.staggeredgrid.StaggeredGridItemSpan
@@ -1397,9 +1399,15 @@ internal fun WallpaperSearchPreviewOverlay(
     var applying by remember { mutableStateOf(false) }
     var originalReadyPages by remember(work.id) { mutableStateOf<Set<Int>>(emptySet()) }
 
-    val pagerState = rememberPagerState(pageCount = { pages.size.coerceAtLeast(1) })
+    val totalPages = maxOf(pages.size, (candidate.pageCount ?: 1).coerceAtLeast(1))
+    val pagerState = rememberPagerState(pageCount = { totalPages })
+    var activePageZoom by remember(work.id) { mutableFloatStateOf(1f) }
     val originalReady = pagerState.currentPage in originalReadyPages
     val dismissY = remember { Animatable(0f) }
+
+    LaunchedEffect(pagerState.currentPage) {
+        activePageZoom = 1f
+    }
 
     val enterProgress = remember { Animatable(if (reducedMotion) 1f else 0f) }
     LaunchedEffect(work.id) {
@@ -1437,6 +1445,8 @@ internal fun WallpaperSearchPreviewOverlay(
     ) {
         HorizontalPager(
             state = pagerState,
+            beyondViewportPageCount = 1,
+            userScrollEnabled = activePageZoom <= 1.02f,
             modifier = Modifier
                 .fillMaxSize()
                 .graphicsLayer {
@@ -1451,12 +1461,14 @@ internal fun WallpaperSearchPreviewOverlay(
                 }
         ) { pagerIdx ->
             val pageObj = pages.getOrNull(pagerIdx)
-            val originalUrl = pageObj?.originalUrl ?: work.thumbUrl
-            var originalBitmap by remember(originalUrl) {
-                mutableStateOf(repository.cachedOriginalBitmap(originalUrl))
+            val originalUrl = pageObj?.originalUrl ?: if (pagerIdx == 0) work.thumbUrl else ""
+            var originalBitmap by remember(pagerIdx, originalUrl) {
+                mutableStateOf(if (originalUrl.isNotBlank()) repository.cachedOriginalBitmap(originalUrl) else null)
             }
-            val thumbBitmap = remember(work.thumbUrl) { repository.cachedBitmap(work.thumbUrl, preview = false) }
-            LaunchedEffect(originalUrl, pageObj) {
+            val thumbBitmap = remember(pagerIdx, work.thumbUrl) {
+                if (pagerIdx == 0) repository.cachedBitmap(work.thumbUrl, preview = false) else null
+            }
+            LaunchedEffect(pagerIdx, originalUrl, pageObj) {
                 if (pageObj != null) {
                     if (originalBitmap == null) {
                         originalBitmap = repository.loadOriginalPreview(pageObj.originalUrl)
@@ -1481,8 +1493,10 @@ internal fun WallpaperSearchPreviewOverlay(
                             onDoubleTap = {
                                 if (zoomScale > 1.05f) {
                                     zoomScale = 1f; panX = 0f; panY = 0f
+                                    if (pagerIdx == pagerState.currentPage) activePageZoom = 1f
                                 } else {
                                     zoomScale = 2.2f
+                                    if (pagerIdx == pagerState.currentPage) activePageZoom = 2.2f
                                 }
                             }
                         )
@@ -1490,6 +1504,9 @@ internal fun WallpaperSearchPreviewOverlay(
                     .pointerInput(pagerIdx) {
                         awaitEachGesture {
                             awaitFirstDown(requireUnconsumed = false)
+                            var dismissDragging = false
+                            var totalDx = 0f
+                            var totalDy = 0f
                             do {
                                 val event = awaitPointerEvent()
                                 val pointerCount = event.changes.count { it.pressed }
@@ -1498,6 +1515,7 @@ internal fun WallpaperSearchPreviewOverlay(
                                 if (pointerCount >= 2 || zoomScale > 1.02f) {
                                     val next = (zoomScale * zoomChange).coerceIn(1f, 3.5f)
                                     zoomScale = next
+                                    if (pagerIdx == pagerState.currentPage) activePageZoom = next
                                     if (next > 1.02f) {
                                         val maxX = size.width * (next - 1f) / 2f
                                         val maxY = size.height * (next - 1f) / 2f
@@ -1507,28 +1525,25 @@ internal fun WallpaperSearchPreviewOverlay(
                                     } else {
                                         panX = 0f; panY = 0f
                                     }
+                                } else if (pointerCount == 1) {
+                                    // Axis-locked downward dismiss: never hijack horizontal page swipes
+                                    totalDx += panChange.x
+                                    totalDy += panChange.y
+                                    if (!dismissDragging && totalDy > 24f && kotlin.math.abs(totalDy) > kotlin.math.abs(totalDx) * 1.45f) {
+                                        dismissDragging = true
+                                    }
+                                    if (dismissDragging) {
+                                        event.changes.forEach { if (it.pressed) it.consume() }
+                                        scope.launch { dismissY.snapTo((dismissY.value + panChange.y).coerceAtLeast(0f)) }
+                                    }
                                 }
                             } while (event.changes.any { it.pressed })
-                        }
-                    }
-                    .then(
-                        if (zoomScale <= 1.02f) {
-                            Modifier.pointerInput(pagerIdx) {
-                                detectVerticalDragGestures(
-                                    onVerticalDrag = { _, dy ->
-                                        scope.launch { dismissY.snapTo((dismissY.value + dy).coerceAtLeast(0f)) }
-                                    },
-                                    onDragEnd = {
-                                        if (dismissY.value > 170f) onDismiss()
-                                        else scope.launch { dismissY.animateTo(0f, spring(dampingRatio = 0.72f)) }
-                                    },
-                                    onDragCancel = {
-                                        scope.launch { dismissY.animateTo(0f, spring(dampingRatio = 0.72f)) }
-                                    }
-                                )
+                            if (dismissDragging) {
+                                if (dismissY.value > 170f) onDismiss()
+                                else scope.launch { dismissY.animateTo(0f, spring(dampingRatio = 0.72f)) }
                             }
-                        } else Modifier
-                    ),
+                        }
+                    },
                 contentAlignment = Alignment.Center
             ) {
                 val bmp = originalBitmap ?: thumbBitmap
@@ -1546,6 +1561,18 @@ internal fun WallpaperSearchPreviewOverlay(
                                 translationY = panY
                             }
                     )
+                } else {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        CircularProgressIndicator(color = colors.accent, strokeWidth = 2.5.dp, modifier = Modifier.size(30.dp))
+                        Text(
+                            text = if (totalPages > 1) "加载第 ${pagerIdx + 1} / $totalPages 张…" else "加载原图中…",
+                            color = Color(0xFFD0C9C0),
+                            fontSize = 12.sp
+                        )
+                    }
                 }
             }
         }
@@ -1598,9 +1625,9 @@ internal fun WallpaperSearchPreviewOverlay(
                             .border(0.75.dp, colors.mediaPillRim, pill)
                             .padding(horizontal = 11.dp, vertical = 7.dp)
                     )
-                    if (pages.size > 1) {
+                    if (totalPages > 1) {
                         Text(
-                            text = "${pagerState.currentPage + 1} / ${pages.size}",
+                            text = "${pagerState.currentPage + 1} / $totalPages",
                             color = Color(0xFFF3F0EA),
                             fontSize = 12.sp,
                             fontWeight = FontWeight.Medium,
@@ -1670,6 +1697,65 @@ internal fun WallpaperSearchPreviewOverlay(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                    }
+                }
+                if (totalPages > 1) {
+                    Spacer(Modifier.height(8.dp))
+                    LazyRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        items(totalPages) { idx ->
+                            val selected = idx == pagerState.currentPage
+                            val pItem = pages.getOrNull(idx)
+                            var miniThumb by remember(idx, pItem?.previewUrl) {
+                                mutableStateOf(pItem?.previewUrl?.let { repository.cachedBitmap(it, preview = false) })
+                            }
+                            LaunchedEffect(idx, pItem?.previewUrl) {
+                                val u = pItem?.previewUrl
+                                if (miniThumb == null && !u.isNullOrBlank()) {
+                                    miniThumb = repository.loadImage(u, preview = false)
+                                }
+                            }
+                            val thumbShape = RoundedCornerShape(9.dp)
+                            Box(
+                                modifier = Modifier
+                                    .size(44.dp)
+                                    .clip(thumbShape)
+                                    .background(if (selected) colors.accent.copy(alpha = 0.28f) else Color(0x33FFFFFF))
+                                    .border(
+                                        width = if (selected) 1.6.dp else 0.7.dp,
+                                        color = if (selected) colors.accent else Color(0x44FFFFFF),
+                                        shape = thumbShape
+                                    )
+                                    .clickable {
+                                        scope.launch { pagerState.animateScrollToPage(idx) }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                val b = miniThumb
+                                if (b != null) {
+                                    Image(
+                                        bitmap = b.asImageBitmap(),
+                                        contentDescription = "第 ${idx + 1} 张",
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                }
+                                Text(
+                                    text = "${idx + 1}",
+                                    color = Color(0xFFF6F3EE),
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    modifier = Modifier
+                                        .align(Alignment.BottomEnd)
+                                        .padding(2.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(Color(0xAA0A0A0E))
+                                        .padding(horizontal = 3.dp, vertical = 1.dp)
+                                )
+                            }
+                        }
                     }
                 }
                 Spacer(Modifier.height(10.dp))

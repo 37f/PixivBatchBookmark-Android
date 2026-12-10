@@ -77,6 +77,7 @@ internal class PixivWallpaperSource(private val userAgent: String) : PixivTagSea
                     .put("userId", work.optString("userId").take(32))
                     .put("width", work.optInt("width", 0))
                     .put("height", work.optInt("height", 0))
+                    .put("pageCount", work.optInt("pageCount", 1))
                     .put("tags", work.optJSONArray("tags") ?: JSONArray())
                     .put("thumb", image)
                     .put("bookmarked", true)
@@ -555,7 +556,9 @@ internal class PixivWallpaperSource(private val userAgent: String) : PixivTagSea
 
     private fun artworkPages(id: String): JSONArray {
         if (!ID.matches(id)) throw WallpaperRequestError(400, "作品 ID 无效。")
-        return jsonBody("$PIXIV/ajax/illust/$id/pages?lang=zh", session()) as? JSONArray
+        val session = currentSession()
+        val url = "$PIXIV/ajax/illust/$id/pages?lang=zh"
+        return (if (session != null) jsonBody(url, session) else jsonBodyOptional(url)) as? JSONArray
             ?: throw invalidResponse()
     }
 

@@ -11,11 +11,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -47,6 +49,7 @@ import top.yukonga.miuix.kmp.theme.lightColorScheme as miuixLightColorScheme
 @Composable
 internal fun SettingsScreen(
     loginStatus: String,
+    checkingLogin: Boolean,
     isDark: Boolean,
     surfaceStyle: SurfaceStyle,
     dynamicTint: Boolean,
@@ -57,6 +60,7 @@ internal fun SettingsScreen(
     bottomContentPaddingDp: Int,
     onLogin: () -> Unit,
     onCheckLogin: () -> Unit,
+    onCancelCheckLogin: () -> Unit,
     onOpenPixiv: () -> Unit,
     onClearLogin: () -> Unit,
     onToggleDark: (Boolean) -> Unit,
@@ -104,16 +108,32 @@ internal fun SettingsScreen(
                 SmallTitle(text = "Pixiv 账号")
                 SettingsCard {
                     Column(modifier = Modifier.padding(14.dp)) {
-                        Text(text = loginStatus, fontSize = 13.sp, color = colors.textSecondary)
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (checkingLogin) {
+                                CircularProgressIndicator(
+                                    color = colors.accent,
+                                    strokeWidth = 2.dp,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                            Text(text = loginStatus, fontSize = 13.sp, color = colors.textSecondary)
+                        }
                         Spacer(Modifier.height(12.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            StudioButton("登录 Pixiv", primary = true, onClick = onLogin, modifier = Modifier.weight(1f))
-                            StudioButton("检查登录", onClick = onCheckLogin, modifier = Modifier.weight(1f))
+                            StudioButton("登录 Pixiv", primary = true, enabled = !checkingLogin, onClick = onLogin, modifier = Modifier.weight(1f))
+                            if (checkingLogin) {
+                                StudioButton("中断检查", danger = true, onClick = onCancelCheckLogin, modifier = Modifier.weight(1f))
+                            } else {
+                                StudioButton("检查登录", onClick = onCheckLogin, modifier = Modifier.weight(1f))
+                            }
                         }
                         Spacer(Modifier.height(8.dp))
                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-                            StudioButton("打开 Pixiv", onClick = onOpenPixiv, modifier = Modifier.weight(1f))
-                            StudioButton("清除登录", danger = true, onClick = onClearLogin, modifier = Modifier.weight(1f))
+                            StudioButton("打开 Pixiv", enabled = !checkingLogin, onClick = onOpenPixiv, modifier = Modifier.weight(1f))
+                            StudioButton("清除登录", danger = true, enabled = !checkingLogin, onClick = onClearLogin, modifier = Modifier.weight(1f))
                         }
                     }
                 }
@@ -204,7 +224,7 @@ internal fun SettingsScreen(
 
                 Spacer(Modifier.height(14.dp))
                 Text(
-                    text = "Pixiv 艺术馆 · v2.0.2",
+                    text = "Pixiv 艺术馆 · v2.1.0",
                     fontSize = 12.sp,
                     color = colors.textSubtle,
                     modifier = Modifier.align(Alignment.CenterHorizontally)

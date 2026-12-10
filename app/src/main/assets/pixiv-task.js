@@ -194,8 +194,8 @@
         if (remaining > 0) await new Promise(function (resolve) { setTimeout(resolve, remaining); });
         await admitted(task);
         // Android durably journals IDs on its bridge thread before allowing the POST.
-        if (AndroidBridge.submitted && AndroidBridge.submitted(task.token,
-                JSON.stringify(indices.map(function (i) { return task.ids[i]; }))) === false)
+        if (AndroidBridge.submitted && (await AndroidBridge.submitted(task.token,
+                JSON.stringify(indices.map(function (i) { return task.ids[i]; })))) === false)
             throw { state: 'storage', message: '无法保存待核验状态，操作尚未提交，已停止' };
         indices.forEach(function (i) { task.sent.add(i); });
         task.lastMutation = Date.now();

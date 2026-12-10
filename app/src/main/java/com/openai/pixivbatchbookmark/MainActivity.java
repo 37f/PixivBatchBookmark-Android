@@ -1,15 +1,14 @@
 package com.openai.pixivbatchbookmark;
 
 import android.annotation.SuppressLint;
-import android.app.Activity;
+import androidx.activity.ComponentActivity;
+import androidx.activity.OnBackPressedCallback;
 import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.graphics.Bitmap;
-import android.graphics.Color;
-import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
@@ -18,11 +17,8 @@ import android.provider.Settings;
 import android.text.method.ScrollingMovementMethod;
 import android.view.Gravity;
 import android.view.View;
-import android.view.ViewGroup;
 import android.view.inputmethod.InputMethodManager;
 import android.webkit.CookieManager;
-import android.webkit.JavascriptInterface;
-import android.webkit.WebChromeClient;
 import android.webkit.WebSettings;
 import android.webkit.WebResourceError;
 import android.webkit.WebResourceRequest;
@@ -31,7 +27,6 @@ import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.RadioButton;
@@ -64,13 +59,14 @@ import java.util.LinkedHashSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
-public class MainActivity extends Activity {
+public class MainActivity extends ComponentActivity {
     private static final String PIXIV_HOME = "https://www.pixiv.net/";
     private static final String PIXIV_LOGIN = "https://accounts.pixiv.net/login?lang=zh";
     private static final int MAX_BATCH_IDS = 10000;
     private static final int REQ_IMPORT_TXT = 1001;
     private static final int REQ_EXPORT_RESULTS = 1002;
     private static final int REQ_SAVE_LOG = 1003;
+    private static final int PIXIV_WALLPAPER = 2;
 
     private final Handler handler = new Handler(Looper.getMainLooper());
     private EditText input;
@@ -84,14 +80,21 @@ public class MainActivity extends Activity {
     private Button startBtn;
     private Button pauseBtn;
     private Button stopBtn;
-    private Button wallpaperToggle;
-    private View wallpaperControls;
     private FrameLayout root;
-    private View mainView;
-    private ScrollView mainScroll;
-    private ImageView wallpaperView;
+    private FrameLayout taskLayer;
+    private View batchRootView;
+    private StudioDesign design;
+    private GalleryComposeHost studio;
+    private OnBackPressedCallback accountBackCallback;
+    private int lastInsetLeft = 0, lastInsetTop = 0, lastInsetRight = 0, lastInsetBottom = 0;
+    private final JsBridge bridge = new JsBridge();
+    private final ExecutorService bridgeIo = Executors.newSingleThreadExecutor();
     private WebView webView;
-    private Button backFromWeb;
+    private android.webkit.WebMessagePort taskPort;
+    private PixivAccountPage account;
+    private boolean clearingLogin;
+    private boolean checkingAfterAccount;
+    private String taskPortScript = "";
 
     private List<String> currentIds = new ArrayList<>();
     private int batchIndex = 0;
@@ -102,7 +105,6 @@ public class MainActivity extends Activity {
     private boolean waitingForResult = false;
     private boolean paused = false;
     private boolean wallpaperOnly = false;
-    private int wallpaperIndex = 1;
     private final BatchGate gate = new BatchGate(new java.security.SecureRandom().nextLong() & 0x3fffffffffffffffL);
     private final List<View> editControls = new ArrayList<>();
     private final StringBuilder resultRows = new StringBuilder();
@@ -127,7 +129,6 @@ public class MainActivity extends Activity {
     private volatile boolean activityAlive = true;
     private Runnable snapshotTask;
 
-    @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
@@ -135,47 +136,80 @@ public class MainActivity extends Activity {
             pendingExportId = savedInstanceState.getString("export_operation", "");
             pendingFileRequest = savedInstanceState.getInt("file_request", 0);
         }
-        // Remember the selected wallpaper; use the newly supplied image on first launch.
-        wallpaperIndex = getPreferences(MODE_PRIVATE).getInt("wallpaper_index", 1) == 0 ? 0 : 1;
         root = new FrameLayout(this);
+        design = new StudioDesign(this);
+        design.apply(root, "page");
         setContentView(root);
+        batchRootView = buildBatchView();
+        studio = new GalleryComposeHost(this, batchRootView, new StudioUi.Actions() {
+            @Override public void login() { showWeb(PIXIV_LOGIN); }
+            @Override public void checkLogin() { startLoginCheck(); }
+            @Override public void clearLogin() { clearLoginSession(); }
+            @Override public void openPixiv() { showWeb(PIXIV_HOME); }
+            @Override public void proxy() { openProxySettings(); }
+            @Override public void immersionChanged(boolean value) {
+                wallpaperOnly = value;
+                scheduleSnapshot();
+            }
+            @Override public void themeChanged(boolean isDark, int artColorArgb) {
+                applySystemTheme(isDark, artColorArgb);
+            }
+        });
+        root.addView(studio.getView(), new FrameLayout.LayoutParams(-1, -1));
+        if (savedInstanceState != null) studio.restoreTab(savedInstanceState.getInt("studio_tab", 0));
 
-        mainView = buildMainView();
-        root.addView(mainView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        // Base fallback back callback (registered BEFORE Compose BackHandlers so overlays intercept first in LIFO order)
+        getOnBackPressedDispatcher().addCallback(this, new OnBackPressedCallback(true) {
+            @Override public void handleOnBackPressed() {
+                if (running && studio.isBatchTab()) {
+                    new AlertDialog.Builder(MainActivity.this).setTitle("停止当前任务？")
+                            .setMessage("已经发出的操作需要核对。")
+                            .setNegativeButton("继续处理", null)
+                            .setPositiveButton("停止任务", (dialog, which) -> stopBatch(userStopReason()))
+                            .show();
+                    return;
+                }
+                if (studio.back()) return;
+                if (running) { studio.batch(); return; }
+                if (checkingLogin) { stopLoginCheck("登录检查已取消"); return; }
+                setEnabled(false);
+                getOnBackPressedDispatcher().onBackPressed();
+                setEnabled(true);
+            }
+        });
+
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            getWindow().setDecorFitsSystemWindows(false);
+            root.setOnApplyWindowInsetsListener((view, insets) -> {
+                android.graphics.Insets bars = insets.getInsets(android.view.WindowInsets.Type.systemBars()
+                        | android.view.WindowInsets.Type.displayCutout());
+                android.graphics.Insets ime = insets.getInsets(android.view.WindowInsets.Type.ime());
+                lastInsetLeft = bars.left;
+                lastInsetTop = bars.top;
+                lastInsetRight = bars.right;
+                lastInsetBottom = Math.max(bars.bottom, ime.bottom);
+                applyNativeViewInsets();
+                studio.keyboard(insets.isVisible(android.view.WindowInsets.Type.ime()));
+                return insets;
+            });
+        }
 
         try {
             recovery = new RecoveryStore(new File(getFilesDir(), "task-recovery"));
             storageOwner = recovery.claimOwner(); // Take over before restoring; old commits are now stale.
         }
         catch (Exception e) { appendLog("恢复文件不可用：" + e.getMessage()); }
-        try (InputStream stream = getAssets().open("pixiv-task.js")) {
-            ByteArrayOutputStream bytes = new ByteArrayOutputStream();
-            byte[] buffer = new byte[4096];
-            int count;
-            while ((count = stream.read(buffer, 0, buffer.length)) != -1) bytes.write(buffer, 0, count);
-            taskScript = bytes.toString("UTF-8");
+        try {
+            taskPortScript = readAsset("task-port.js");
+            taskScript = readAsset("pixiv-task.js");
         } catch (Exception e) {
             appendLog("无法加载收藏程序：" + e.getMessage());
         }
 
-        webView = createWebView(0);
-
-        FrameLayout webLayer = new FrameLayout(this);
-        webLayer.setBackgroundColor(Color.WHITE);
-        webLayer.addView(webView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        backFromWeb = new Button(this);
-        backFromWeb.setText("返回工具");
-        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(dp(120), dp(48));
-        bp.gravity = Gravity.TOP | Gravity.END;
-        bp.topMargin = dp(8);
-        bp.rightMargin = dp(8);
-        webLayer.addView(backFromWeb, bp);
-        backFromWeb.setOnClickListener(v -> showMain());
-        webLayer.setVisibility(View.GONE);
-        webLayer.setTag("webLayer");
-        root.addView(webLayer, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-
-        appendLog("安卓版 v1.0 快速队列·双壁纸版已启动。");
+        taskLayer = new FrameLayout(this);
+        taskLayer.setVisibility(View.INVISIBLE);
+        root.addView(taskLayer, new FrameLayout.LayoutParams(-1, -1));
+        appendLog("Pixiv 艺术馆已启动。");
         setEditingEnabled(false);
         startBtn.setEnabled(false);
         restoreState();
@@ -191,277 +225,234 @@ public class MainActivity extends Activity {
                 && (recovery == null || recovery.isOwner(storageOwner));
     }
 
-    @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
+    @SuppressLint("SetJavaScriptEnabled")
     private WebView createWebView(final long generation) {
         WebView created = new WebView(this);
         webView = created;
         pageGeneration = generation;
-        WebSettings settings = webView.getSettings();
+        WebSettings settings = created.getSettings();
         settings.setJavaScriptEnabled(true);
         settings.setDomStorageEnabled(true);
-        settings.setDatabaseEnabled(true);
-        settings.setLoadWithOverviewMode(true);
-        settings.setUseWideViewPort(true);
+        settings.setAllowFileAccess(false);
+        settings.setAllowContentAccess(false);
+        settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER_ALLOW);
         CookieManager.getInstance().setAcceptCookie(true);
-        CookieManager.getInstance().setAcceptThirdPartyCookies(webView, true);
-        webView.setWebChromeClient(new WebChromeClient());
-        webView.setWebViewClient(new WebViewClient() {
+        CookieManager.getInstance().setAcceptThirdPartyCookies(created, false);
+        created.setWebViewClient(new WebViewClient() {
+            @Override public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest request) {
+                if (!request.isForMainFrame()) return false;
+                Uri url = request.getUrl();
+                if ("https".equals(url.getScheme()) && "www.pixiv.net".equals(url.getEncodedAuthority())) return false;
+                if (ownsPage(view, generation) && operationActive()) {
+                    if (checkingLogin) stopLoginCheck("Pixiv 会话需要重新登录。");
+                    else if (running) stopBatch("Pixiv 会话需要重新登录。");
+                }
+                return true;
+            }
+
             @Override public void onPageFinished(WebView view, String url) {
                 if (!ownsPage(view, generation) || !operationActive() || batchQueueActive || !gate.isActive(generation)) return;
                 if (url != null && url.equals(view.getUrl()) && gate.pageReady(generation, url)) {
                     armTimeout(taskToken);
-                    String script = taskScript + "\nPixivBatchTask.run('" + taskKind + "','"
-                            + taskToken + "','" + taskId + "'," + batchPrivate + ","
-                            + JSONObject.quote(batchCsrf) + ");";
-                    if (paused) script += "PixivBatchTask.pause();";
-                    webView.evaluateJavascript(script, null);
+                    connectTaskPort(view, generation);
                 }
             }
 
             @Override public void onPageStarted(WebView view, String url, Bitmap favicon) {
-                if (!ownsPage(view, generation)) return;
-                if (batchQueueActive) { stopBatch("任务页面发生跳转，已停止；已提交但未核验的作品需要核对。"); return; }
-                if (!operationActive() || !gate.isActive(generation)) return;
-                try {
-                    String host = new java.net.URI(url).getHost();
-                    if ("accounts.pixiv.net".equals(host)) {
-                        if (checkingLogin) stopLoginCheck("网页跳转到了登录页：当前会话未登录或已失效。");
-                        else stopBatch("网页跳转到了登录页，请先登录 Pixiv。");
-                    }
-                } catch (Exception ignored) {}
+                if (ownsPage(view, generation) && batchQueueActive)
+                    stopBatch("任务页面发生跳转，已停止；请核对已提交作品。");
             }
 
             @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
                 if (ownsPage(view, generation) && operationActive() && request.isForMainFrame()
                         && (batchQueueActive || gate.acceptsPageError(generation, request.getUrl().toString()))
                         && request.getUrl().toString().equals(view.getUrl())) {
-                    String reason = "网页加载失败：" + error.getDescription() + "。请检查 NekoBox/VPN 和网络后重试。";
+                    String reason = "网页加载失败：" + error.getDescription() + "。请检查网络或 VPN。";
                     if (checkingLogin) stopLoginCheck(reason); else stopBatch(reason);
                 }
             }
         });
-        webView.addJavascriptInterface(new JsBridge(), "AndroidBridge");
-
         return created;
     }
 
     private void replaceWebView(long generation) {
-        WebView previous = webView;
-        FrameLayout layer = findWebLayer();
-        layer.removeView(previous);
-        WebView current = createWebView(generation);
-        layer.addView(current, 0, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
-        // CookieManager/profile storage is shared; only this navigation/document instance retires.
-        previous.stopLoading(); previous.removeJavascriptInterface("AndroidBridge"); previous.destroy();
+        closeTaskPort();
+        if (webView != null) {
+            taskLayer.removeView(webView);
+            webView.stopLoading();
+            webView.destroy();
+        }
+        taskLayer.addView(createWebView(generation), new FrameLayout.LayoutParams(-1, -1));
     }
 
-    private View buildMainView() {
-        FrameLayout themed = new FrameLayout(this);
-        themed.setBackgroundColor(Color.rgb(255, 239, 246));
+    private String readAsset(String name) throws java.io.IOException {
+        try (InputStream stream = getAssets().open(name);
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream()) {
+            byte[] buffer = new byte[4096];
+            int count;
+            while ((count = stream.read(buffer)) != -1) bytes.write(buffer, 0, count);
+            return bytes.toString("UTF-8");
+        }
+    }
 
-        wallpaperView = new ImageView(this);
-        wallpaperView.setImageResource(wallpaperIndex == 0 ? R.drawable.wallpaper : R.drawable.wallpaper_pink);
-        wallpaperView.setScaleType(ImageView.ScaleType.CENTER_CROP);
-        wallpaperView.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        themed.addView(wallpaperView, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    private void connectTaskPort(WebView view, long generation) {
+        String nonce = java.util.UUID.randomUUID().toString();
+        String start = taskPortScript + "\nconnectPixivTask(" + JSONObject.quote(nonce) + ",function(){\n"
+                + taskScript + "\nPixivBatchTask.run(" + JSONObject.quote(taskKind) + ","
+                + JSONObject.quote(Long.toString(generation)) + "," + JSONObject.quote(taskId) + ","
+                + batchPrivate + "," + JSONObject.quote(batchCsrf) + ");"
+                + (paused ? "PixivBatchTask.pause();" : "") + "});";
+        view.evaluateJavascript(start, result -> {
+            if (!"true".equals(result) || !ownsPage(view, generation) || !gate.isActive(generation)) return;
+            android.webkit.WebMessagePort[] ports = view.createWebMessageChannel();
+            android.webkit.WebMessagePort local = ports[0];
+            taskPort = local;
+            local.setWebMessageCallback(new android.webkit.WebMessagePort.WebMessageCallback() {
+                @Override public void onMessage(android.webkit.WebMessagePort port, android.webkit.WebMessage message) {
+                    if (taskPort == local && ownsPage(view, generation)) receiveTaskMessage(local, message.getData());
+                }
+            });
+            view.postWebMessage(new android.webkit.WebMessage(nonce, new android.webkit.WebMessagePort[]{ports[1]}),
+                    Uri.parse("https://www.pixiv.net"));
+        });
+    }
 
-        mainScroll = new ScrollView(this);
-        mainScroll.setFillViewport(true);
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(16), dp(16), dp(16), dp(84));
-        mainScroll.addView(box, new ScrollView.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        themed.addView(mainScroll, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+    private void receiveTaskMessage(android.webkit.WebMessagePort port, String body) {
+        if (body == null || body.length() > 64 * 1024) return;
+        try {
+            JSONObject message = new JSONObject(body);
+            JSONArray args = message.getJSONArray("args");
+            String token = args.getString(0);
+            switch (message.getString("type")) {
+                case "result":
+                    bridge.result(token, args.getString(1), args.getString(2), args.getString(3));
+                    break;
+                case "event":
+                    bridge.event(token, args.getString(1), args.getString(2));
+                    break;
+                case "submitted":
+                    long serial = message.getLong("sequence");
+                    String ids = args.getString(1);
+                    bridgeIo.execute(() -> {
+                        boolean accepted = bridge.submitted(token, ids);
+                        handler.post(() -> {
+                            if (port != taskPort || !activityAlive) return;
+                            try {
+                                String reply = new JSONObject().put("sequence", serial).put("ok", accepted).toString();
+                                port.postMessage(new android.webkit.WebMessage(reply));
+                            } catch (Exception ignored) {}
+                        });
+                    });
+                    break;
+                default:
+                    break;
+            }
+        } catch (org.json.JSONException ignored) {}
+    }
 
-        LinearLayout header = panel(box);
-        LinearLayout titleRow = row();
-        titleRow.setGravity(Gravity.CENTER_VERTICAL);
-        ImageView icon = new ImageView(this);
-        icon.setImageResource(R.drawable.icon_source);
-        icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        titleRow.addView(icon, new LinearLayout.LayoutParams(dp(48), dp(48)));
-        TextView title = text("Pixiv 批量收藏工具", 22, true);
-        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
-        titleParams.leftMargin = dp(12);
-        titleRow.addView(title, titleParams);
-        header.addView(titleRow);
+    private void closeTaskPort() {
+        if (taskPort == null) return;
+        taskPort.close();
+        taskPort = null;
+    }
 
-        TextView subtitle = text("v1.0 快速队列·双壁纸版 · 自动提取作品 ID；画师/用户 ID 会尽量自动排除。账号密码只输入 Pixiv 官方网页。", 13, false);
-        subtitle.setTextColor(Color.DKGRAY);
-        add(header, subtitle, 0, 10, 0, 10);
+    private View buildBatchView() {
+        FrameLayout container = new FrameLayout(this);
 
-        loginStatus = text("● 登录状态：未检查", 14, true);
-        add(header, loginStatus, 0, 0, 0, 10);
+        ScrollView scroller = new ScrollView(this);
+        scroller.setFillViewport(true);
+        scroller.setVerticalScrollBarEnabled(false);
 
-        LinearLayout loginRow = row();
-        Button login = button("登录 Pixiv");
-        Button checkLogin = button("检查登录");
-        Button clearLogin = button("清除登录");
-        loginRow.addView(login, weight());
-        loginRow.addView(checkLogin, weightWithLeft());
-        loginRow.addView(clearLogin, weightWithLeft());
-        header.addView(loginRow);
+        LinearLayout page = design.page();
+        page.setPadding(dp(20), dp(18), dp(20), dp(112));
+        design.apply(page, "tool-page");
+        scroller.addView(page);
 
-        LinearLayout webRow = row();
-        Button home = button("打开 Pixiv");
-        Button proxy = button("代理设置");
-        webRow.addView(home, weight());
-        webRow.addView(proxy, weightWithLeft());
-        add(header, webRow, 0, 6, 0, 0);
+        TextView largeTitle = design.text("批量收藏", 32, "heading", false);
+        design.add(page, largeTitle, 4);
+        loginStatus = design.text("会话待检查", 13, "muted", false);
+        design.add(page, loginStatus, 6);
 
-        login.setOnClickListener(v -> showWeb(PIXIV_LOGIN));
-        home.setOnClickListener(v -> showWeb(PIXIV_HOME));
-        checkLogin.setOnClickListener(v -> startLoginCheck());
-        clearLogin.setOnClickListener(v -> clearLoginSession());
-        proxy.setOnClickListener(v -> openProxySettings());
-        editControls.add(login);
-        editControls.add(home);
-        editControls.add(checkLogin);
-        editControls.add(clearLogin);
-        editControls.add(proxy);
-
-        LinearLayout inputPanel = panel(box);
-        inputPanel.addView(text("作品 ID", 16, true));
-        TextView inputTip = text("支持作品链接、纯 ID、pixiv id: 123 的混合文本。含“画师/作者/用户”的 Pixiv ID 会自动忽略。", 12, false);
-        inputTip.setTextColor(Color.DKGRAY);
-        add(inputPanel, inputTip, 0, 5, 0, 8);
-
+        // Step 1: 作品输入
+        LinearLayout editor = section(page, "1 · 作品输入");
         input = new EditText(this);
-        input.setHint("例如：\n画师鉴赏：桃豆こまもち🍡\npixiv id：42658805   ← 画师 ID，会忽略\n💗-pixiv id：97003966\n今日は冷えますねっ…-pixiv id：103816477\n\n也支持 Pixiv 作品链接。\n");
+        input.setInputType(android.text.InputType.TYPE_CLASS_TEXT
+                | android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         input.setGravity(Gravity.TOP | Gravity.START);
-        input.setMinLines(9);
+        input.setMinLines(5);
+        input.setMaxLines(8);
         input.setTextSize(15);
-        input.setTextColor(Color.rgb(48, 37, 27));
-        input.setHintTextColor(Color.rgb(103, 91, 77));
+        input.setHint("粘贴 Pixiv 作品链接或 ID（自动忽略画师/用户 ID）");
         input.setPadding(dp(12), dp(12), dp(12), dp(12));
-        input.setBackground(surface(Color.argb(215, 255, 253, 248), 10));
-        add(inputPanel, input, 0, 4, 0, 8);
-        editControls.add(input);
+        design.apply(input, "field");
+        design.add(editor, input, 10);
 
-        LinearLayout parseRow1 = row();
-        Button paste = button("粘贴剪贴板");
-        Button parse = button("解析 ID");
-        parseRow1.addView(paste, weight());
-        parseRow1.addView(parse, weightWithLeft());
-        inputPanel.addView(parseRow1);
+        Button paste = button("粘贴");
+        Button parse = design.button("解析 ID", true, null);
+        LinearLayout parseRow = new LinearLayout(this);
+        design.split(parseRow, new View[]{paste, parse}, 10);
+        design.add(editor, parseRow, 10);
 
-        LinearLayout parseRow2 = row();
         Button importTxt = button("导入 TXT");
         Button clear = button("清空");
-        parseRow2.addView(importTxt, weight());
-        parseRow2.addView(clear, weightWithLeft());
-        add(inputPanel, parseRow2, 0, 6, 0, 0);
-        editControls.add(paste);
-        editControls.add(parse);
-        editControls.add(importTxt);
-        editControls.add(clear);
+        LinearLayout importRow = new LinearLayout(this);
+        design.split(importRow, new View[]{importTxt, clear}, 10);
+        design.add(editor, importRow, 8);
 
-        LinearLayout actionPanel = panel(box);
-        detected = text("已识别：0 个作品", 15, true);
-        add(actionPanel, detected, 0, 0, 0, 6);
+        // Step 2: 确认范围
+        LinearLayout scopeCard = section(page, "2 · 确认范围");
+        detected = design.text("已识别：0 个作品", 14, "accent", true);
+        design.add(scopeCard, detected, 8);
+        RadioGroup scopes = new RadioGroup(this);
+        scopes.setOrientation(LinearLayout.HORIZONTAL);
+        publicRadio = scope("公开收藏");
+        privateRadio = scope("私密收藏");
+        scopes.addView(publicRadio);
+        scopes.addView(privateRadio);
+        scopes.check(publicRadio.getId());
+        scopes.setOnCheckedChangeListener((group, checkedId) -> scheduleSnapshot());
+        design.add(scopeCard, scopes, 6);
 
-        RadioGroup rg = new RadioGroup(this);
-        rg.setOrientation(LinearLayout.HORIZONTAL);
-        publicRadio = new RadioButton(this);
-        publicRadio.setId(View.generateViewId());
-        publicRadio.setText("公开收藏");
-        publicRadio.setTextColor(Color.rgb(48, 37, 27));
-        privateRadio = new RadioButton(this);
-        privateRadio.setId(View.generateViewId());
-        privateRadio.setText("私密收藏");
-        privateRadio.setTextColor(Color.rgb(48, 37, 27));
-        rg.addView(publicRadio);
-        rg.addView(privateRadio);
-        rg.check(publicRadio.getId());
-        rg.setOnCheckedChangeListener((group, checkedId) -> scheduleSnapshot());
-        actionPanel.addView(rg);
-        editControls.add(publicRadio);
-        editControls.add(privateRadio);
-
+        // Step 3: 执行控制（运行中保持进度、暂停/继续、停止在同一易触达区域）
+        LinearLayout queue = section(page, "3 · 执行任务");
         progress = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
         progress.setMax(100);
-        progress.setProgress(0);
-        add(actionPanel, progress, 0, 8, 0, 8);
+        progress.setContentDescription("批量任务进度");
+        design.apply(progress, "progress");
+        design.add(queue, progress, 8);
 
-        LinearLayout actionRow = row();
-        startBtn = button("开始批量收藏");
-        startBtn.setBackgroundTintList(new android.content.res.ColorStateList(
-                new int[][] { new int[] { android.R.attr.state_enabled }, new int[] {} },
-                new int[] { Color.rgb(139, 85, 43), Color.rgb(216, 207, 194) }));
-        startBtn.setTextColor(Color.WHITE);
+        startBtn = design.button("开始批量收藏", true, null);
         pauseBtn = button("暂停");
-        pauseBtn.setEnabled(false);
         stopBtn = button("停止");
+        pauseBtn.setEnabled(false);
         stopBtn.setEnabled(false);
-        actionRow.addView(startBtn, weight());
-        actionRow.addView(pauseBtn, weightWithLeft());
-        actionRow.addView(stopBtn, weightWithLeft());
-        actionPanel.addView(actionRow);
+        design.apply(stopBtn, "danger");
 
-        Button removeBtn = button("批量取消收藏");
-        add(actionPanel, removeBtn, 0, 6, 0, 0);
-        editControls.add(removeBtn);
+        design.add(queue, startBtn, 12);
+        LinearLayout commands = new LinearLayout(this);
+        design.split(commands, new View[]{pauseBtn, stopBtn}, 10);
+        design.add(queue, commands, 8);
 
-        TextView tip = text("复用同一个 Pixiv 页面：最多 2 个查询并行，修改请求串行并适度间隔；取消每组最多 5 条，逐个核验。收藏模式相同跳过；模式不同直接调用 Pixiv 当前的可见性修改接口，不再先取消再重新收藏。批量取消会处理公开及私密收藏。", 13, false);
-        tip.setTextColor(Color.DKGRAY);
-        add(actionPanel, tip, 0, 10, 0, 0);
+        Button remove = button("批量取消收藏");
+        design.apply(remove, "danger");
+        design.add(queue, remove, 8);
 
-        LinearLayout resultPanel = panel(box);
-        add(resultPanel, text("任务进度与结果", 16, true), 0, 0, 0, 8);
-        resultView = text("暂无结果", 13, false);
-        resultView.setTextIsSelectable(true);
-        resultView.setPadding(dp(10), dp(10), dp(10), dp(10));
-        resultView.setBackground(surface(Color.argb(215, 255, 253, 248), 10));
-        resultView.setMovementMethod(new ScrollingMovementMethod());
-        resultPanel.addView(resultView, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(190)));
-        LinearLayout resultButtons = row();
-        Button exportResults = button("导出结果");
-        Button saveLog = button("保存日志");
-        resultButtons.addView(exportResults, weight());
-        resultButtons.addView(saveLog, weightWithLeft());
-        add(resultPanel, resultButtons, 0, 6, 0, 0);
+        // Step 4: 结果与日志
+        LinearLayout results = section(page, "4 · 任务结果与日志");
+        resultView = output("暂无结果");
+        design.add(results, resultView, 10);
+        Button export = button("导出结果");
+        Button exportLog = button("保存日志");
+        LinearLayout exports = new LinearLayout(this);
+        design.split(exports, new View[]{export, exportLog}, 10);
+        design.add(results, exports, 10);
 
-        LinearLayout logPanel = panel(box);
-        add(logPanel, text("处理日志", 16, true), 0, 0, 0, 8);
-        log = text("", 13, false);
-        log.setTextIsSelectable(true);
-        log.setMovementMethod(new ScrollingMovementMethod());
-        log.setPadding(dp(10), dp(10), dp(10), dp(10));
-        log.setBackground(surface(Color.argb(215, 255, 253, 248), 10));
-        logPanel.addView(log, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(230)));
+        design.add(results, design.text("处理日志", 14, "muted", true), 14);
+        log = output("");
+        design.add(results, log, 6);
 
-        wallpaperToggle = button("看看兽娘麻麻˃ 𖥦 ˂");
-        wallpaperToggle.setTextSize(12);
-        wallpaperToggle.setBackground(surface(Color.argb(225, 255, 249, 240), 18));
-        // Keep both controls visible in either mode, without overlapping on narrow screens.
-        LinearLayout wallpaperRow = row();
-        Button changeWallpaper = button("切换壁纸");
-        changeWallpaper.setTextSize(12);
-        changeWallpaper.setBackground(surface(Color.argb(225, 255, 249, 240), 18));
-        wallpaperRow.addView(changeWallpaper, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f));
-        LinearLayout.LayoutParams toggleParams = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 2f);
-        toggleParams.leftMargin = dp(8);
-        wallpaperRow.addView(wallpaperToggle, toggleParams);
-        wallpaperControls = wallpaperRow;
-        FrameLayout.LayoutParams wp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(46));
-        wp.gravity = Gravity.BOTTOM;
-        wp.leftMargin = dp(12);
-        wp.rightMargin = dp(12);
-        wp.bottomMargin = dp(14);
-        themed.addView(wallpaperControls, wp);
-        changeWallpaper.setOnClickListener(v -> new AlertDialog.Builder(this)
-                .setTitle("选择壁纸")
-                .setSingleChoiceItems(new String[]{"原壁纸（秋叶）", "新壁纸（粉色兔耳）"}, wallpaperIndex, (dialog, which) -> {
-                    wallpaperIndex = which;
-                    wallpaperView.setImageResource(which == 0 ? R.drawable.wallpaper : R.drawable.wallpaper_pink);
-                    getPreferences(MODE_PRIVATE).edit().putInt("wallpaper_index", which).apply();
-                    dialog.dismiss();
-                })
-                .setNegativeButton("取消", null)
-                .show());
-        wallpaperToggle.setOnClickListener(v -> toggleWallpaperMode());
-
+        java.util.Collections.addAll(editControls, input, paste, parse, importTxt, clear, publicRadio, privateRadio, remove);
         paste.setOnClickListener(v -> pasteClipboard());
         parse.setOnClickListener(v -> parseIds(true));
         importTxt.setOnClickListener(v -> openTextImport());
@@ -469,23 +460,75 @@ public class MainActivity extends Activity {
             input.setText("");
             currentIds.clear();
             detected.setText("已识别：0 个作品");
-            log.setText("");
             resultRows.setLength(0);
             resultView.setText("暂无结果");
-            progress.setProgress(0);
             scheduleSnapshot();
         });
         startBtn.setOnClickListener(v -> startBatch(false));
-        removeBtn.setOnClickListener(v -> confirmRemoveBatch());
+        remove.setOnClickListener(v -> confirmRemoveBatch());
         pauseBtn.setOnClickListener(v -> togglePause());
         stopBtn.setOnClickListener(v -> stopBatch(userStopReason()));
-        exportResults.setOnClickListener(v -> exportResults());
-        saveLog.setOnClickListener(v -> saveLog());
-        return themed;
+        export.setOnClickListener(v -> exportResults());
+        exportLog.setOnClickListener(v -> saveLog());
+
+        container.addView(scroller, new FrameLayout.LayoutParams(-1, -1));
+
+        // Collapsing scroll-edge compact header matching Home & Settings
+        LinearLayout compactBar = new LinearLayout(this);
+        compactBar.setOrientation(LinearLayout.VERTICAL);
+        compactBar.setAlpha(0f);
+        compactBar.setVisibility(View.INVISIBLE);
+        design.apply(compactBar, "topbar-glass");
+        TextView compactTitle = design.text("批量收藏", 17, "heading", false);
+        compactTitle.setPadding(dp(20), dp(12), dp(20), dp(11));
+        compactBar.addView(compactTitle, new LinearLayout.LayoutParams(-1, -2));
+        View edgeLine = new View(this);
+        design.apply(edgeLine, "line");
+        compactBar.addView(edgeLine, new LinearLayout.LayoutParams(-1, dp(1)));
+        container.addView(compactBar, new FrameLayout.LayoutParams(-1, -2, Gravity.TOP));
+
+        final float threshold = design.dpf(48f);
+        scroller.getViewTreeObserver().addOnScrollChangedListener(() -> {
+            float t = Math.max(0f, Math.min(1f, scroller.getScrollY() / threshold));
+            largeTitle.setAlpha(Math.max(0f, 1f - t * 1.15f));
+            compactBar.setAlpha(t);
+            compactBar.setVisibility(t > 0.02f ? View.VISIBLE : View.INVISIBLE);
+        });
+
+        return container;
+    }
+
+    private LinearLayout section(LinearLayout parent, String name) {
+        LinearLayout panel = new LinearLayout(this);
+        panel.setOrientation(LinearLayout.VERTICAL);
+        panel.setPadding(dp(14), dp(14), dp(14), dp(14));
+        design.apply(panel, "surface");
+        design.add(panel, design.text(name, 18, "text", true), 0);
+        design.add(parent, panel, 18);
+        return panel;
+    }
+
+    private RadioButton scope(String label) {
+        RadioButton radio = new RadioButton(this);
+        radio.setId(View.generateViewId());
+        radio.setText(label);
+        radio.setMinHeight(dp(48));
+        design.apply(radio, "radio");
+        return radio;
+    }
+
+    private TextView output(String text) {
+        TextView view = design.text(text, 13, "mono", false);
+        view.setTextIsSelectable(true);
+        view.setMovementMethod(new ScrollingMovementMethod());
+        view.setPadding(dp(10), dp(10), dp(10), dp(10));
+        view.setMinHeight(dp(76));
+        view.setMaxHeight(dp(184));
+        return view;
     }
 
     private boolean operationActive() {
-        return running || checkingLogin || restoringState;
+        return running || checkingLogin || restoringState || clearingLogin;
     }
 
     private void pasteClipboard() {
@@ -512,6 +555,20 @@ public class MainActivity extends Activity {
         }
         hideKeyboard();
         scheduleSnapshot();
+    }
+
+    /** Stages a confirmed wallpaper result in the existing bookmark queue. Call on the UI thread. */
+    public boolean stageWallpaperBookmark(String artworkId) {
+        if (!activityAlive || input == null || operationActive() || fileBusy ||
+                artworkId == null || !artworkId.matches("[1-9][0-9]{4,11}")) return false;
+        List<String> staged = PixivIdParser.extract(input.getText().toString());
+        if (!staged.contains(artworkId)) {
+            if (staged.size() >= MAX_BATCH_IDS) return false;
+            if (input.length() > 0) input.append("\n");
+            input.append(PIXIV_HOME + "artworks/" + artworkId);
+        }
+        parseIds(false);
+        return true;
     }
 
     private String joinPreview(List<String> ids) {
@@ -544,7 +601,7 @@ public class MainActivity extends Activity {
     private void startBatch(boolean remove) {
         if (operationActive() || fileBusy) return;
         if (recovery == null) { toast("恢复文件不可用，无法安全开始任务"); return; }
-        if (taskScript.isEmpty()) {
+        if (taskScript.isEmpty() || taskPortScript.isEmpty()) {
             toast("收藏程序未加载，请重新安装");
             return;
         }
@@ -579,24 +636,22 @@ public class MainActivity extends Activity {
         pauseBtn.setEnabled(true);
         stopBtn.setEnabled(true);
         progress.setProgress(0);
-        loginStatus.setText("● 登录状态：正在检查…");
+        setLoginStatus("登录状态：正在检查…");
         appendLog("正在检查 Pixiv 登录会话并取得收藏安全令牌…");
-        showWebHidden();
         beginTask("login", currentIds.get(0), PIXIV_HOME);
         persistState();
     }
 
     private void startLoginCheck() {
         if (operationActive() || fileBusy) return;
-        if (taskScript.isEmpty()) {
+        if (taskScript.isEmpty() || taskPortScript.isEmpty()) {
             toast("登录检查程序未加载，请重新安装");
             return;
         }
         checkingLogin = true;
         setEditingEnabled(false);
-        loginStatus.setText("● 登录状态：检查中…");
+        setLoginStatus("登录状态：检查中…");
         appendLog("正在检查 Pixiv 登录会话…");
-        showWebHidden();
         beginTask("check", "0", PIXIV_HOME);
     }
 
@@ -605,9 +660,8 @@ public class MainActivity extends Activity {
         waitingForResult = false;
         cancelPending();
         setEditingEnabled(true);
-        loginStatus.setText("● 登录状态：未登录或检查失败");
+        setLoginStatus("登录状态：未登录或检查失败");
         appendLog(reason);
-        showMain();
         persistState();
     }
 
@@ -741,7 +795,6 @@ public class MainActivity extends Activity {
         } else {
             appendLog(String.format(Locale.CHINA, "完成：成功 %d（其中转换 %d），同模式跳过 %d，无效/不存在 %d，失败 %d。", ok, converted, skip, invalid, fail));
         }
-        showMain();
         persistState();
     }
 
@@ -766,7 +819,6 @@ public class MainActivity extends Activity {
         pauseBtn.setText("暂停");
         stopBtn.setEnabled(false);
         appendLog(reason + (pendingCount == 0 ? "" : " 待核验 " + pendingCount + " 个，请核对后再手动处理。"));
-        showMain();
         persistState();
     }
 
@@ -789,23 +841,34 @@ public class MainActivity extends Activity {
             webView.evaluateJavascript("if(window.PixivBatchTask)PixivBatchTask.cancel();", null);
             webView.stopLoading();
         }
+        closeTaskPort();
     }
 
     private void clearLoginSession() {
         if (operationActive()) return;
         new AlertDialog.Builder(this)
                 .setTitle("清除 Pixiv 登录")
-                .setMessage("将清除本应用 WebView 中的 Pixiv Cookie 和网页缓存。不会影响你其他浏览器里的 Pixiv 登录。")
-                .setNegativeButton("取消", null)
+                .setMessage("将清除本应用的 Pixiv 登录会话、网页和图片缓存。已设为壁纸的图片可在设置中清除。")
+                .setNegativeButton("返回", null)
                 .setPositiveButton("清除", (dialog, which) -> {
+                    clearingLogin = true;
+                    setEditingEnabled(false);
+                    studio.closeGallery();
                     CookieManager cm = CookieManager.getInstance();
                     cm.removeAllCookies(value -> runOnUiThread(() -> {
+                        if (!activityAlive) return;
                         cm.flush();
-                        webView.clearCache(true);
-                        webView.clearHistory();
-                        webView.loadUrl("about:blank");
-                        loginStatus.setText("● 登录状态：已清除");
-                        appendLog("已清除本应用内 Pixiv 登录 Cookie 与网页缓存。");
+                        if (webView != null) {
+                            webView.clearCache(true);
+                            webView.clearHistory();
+                            webView.loadUrl("about:blank");
+                        }
+                        android.webkit.WebStorage.getInstance().deleteAllData();
+                        studio.closeGallery();
+                        clearingLogin = false;
+                        setEditingEnabled(true);
+                        setLoginStatus("登录会话已清除");
+                        appendLog("已清除本应用内的 Pixiv 登录会话。");
                         persistState();
                     }));
                 })
@@ -825,24 +888,6 @@ public class MainActivity extends Activity {
                     }
                 })
                 .show();
-    }
-
-    private void toggleWallpaperMode() {
-        wallpaperOnly = !wallpaperOnly;
-        // Show the complete picture in display mode, and fill the background in tool mode.
-        wallpaperView.setScaleType(wallpaperOnly ? ImageView.ScaleType.FIT_CENTER : ImageView.ScaleType.CENTER_CROP);
-        if (wallpaperOnly) {
-            mainScroll.setVisibility(View.GONE);
-            wallpaperView.bringToFront();
-            wallpaperControls.bringToFront();
-            wallpaperToggle.setText("再见兽娘麻麻⊙﹏⊙");
-        } else {
-            mainScroll.setVisibility(View.VISIBLE);
-            mainScroll.bringToFront();
-            wallpaperControls.bringToFront();
-            wallpaperToggle.setText("看看兽娘麻麻˃ 𖥦 ˂");
-        }
-        scheduleSnapshot();
     }
 
     private void recordResult(String id, String result, String detail) {
@@ -1084,8 +1129,8 @@ public class MainActivity extends Activity {
                 progress.setProgress(Math.max(0, Math.min(100, number(saved, "progress"))));
                 detected.setText("已识别：" + currentIds.size() + " 个作品（恢复）");
                 // Session secrets never enter the snapshot; always re-check login for a new task.
-                loginStatus.setText("● 登录状态：需重新检查");
-                if (Boolean.parseBoolean(saved.get("wallpaperOnly"))) toggleWallpaperMode();
+                setLoginStatus("登录状态：需重新检查");
+                if (Boolean.parseBoolean(saved.get("wallpaperOnly"))) studio.showImmersive(true);
                 if (Boolean.parseBoolean(saved.get("interrupted")))
                     appendLog("上次任务因页面重建或进程退出而中断，已恢复为停止状态；不会自动重试。未报告的作品仍在输入中。");
                 pendingCount = uncertain.size();
@@ -1110,6 +1155,7 @@ public class MainActivity extends Activity {
         persistState(); // Files carry text; only the small picker identity enters Bundle.
         outState.putString("export_operation", pendingExportId);
         outState.putInt("file_request", pendingFileRequest);
+        outState.putInt("studio_tab", studio.selectedTab());
         super.onSaveInstanceState(outState);
     }
 
@@ -1119,55 +1165,86 @@ public class MainActivity extends Activity {
         super.onPause();
     }
 
+    private void setLoginStatus(String status) {
+        loginStatus.setText(status);
+        studio.loginStatus(status);
+    }
+
+    private void applyNativeViewInsets() {
+        if (batchRootView != null) {
+            batchRootView.setPadding(lastInsetLeft, lastInsetTop, lastInsetRight, lastInsetBottom);
+        }
+        if (account != null) {
+            account.getView().setPadding(lastInsetLeft, lastInsetTop, lastInsetRight, lastInsetBottom);
+        }
+    }
+
+    private void applySystemTheme(boolean isDark, int artColorArgb) {
+        if (design != null) {
+            design.update(new StudioColors(!isDark, artColorArgb));
+        }
+        if (android.os.Build.VERSION.SDK_INT >= 30) {
+            android.view.WindowInsetsController ctrl = getWindow().getInsetsController();
+            if (ctrl != null) {
+                int mask = android.view.WindowInsetsController.APPEARANCE_LIGHT_STATUS_BARS
+                        | android.view.WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                ctrl.setSystemBarsAppearance(isDark ? 0 : mask, mask);
+            }
+        } else {
+            View decor = getWindow().getDecorView();
+            int flags = decor.getSystemUiVisibility();
+            if (isDark) {
+                flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            } else {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+            }
+            decor.setSystemUiVisibility(flags);
+        }
+    }
+
     private void showWeb(String url) {
-        FrameLayout webLayer = findWebLayer();
-        mainView.setVisibility(View.GONE);
-        webLayer.setVisibility(View.VISIBLE);
-        backFromWeb.setVisibility(View.VISIBLE);
-        webView.loadUrl(url);
+        if (operationActive()) { toast("请先结束当前任务"); return; }
+        if (account != null) return;
+        checkingAfterAccount = PIXIV_LOGIN.equals(url);
+        account = new PixivAccountPage(this, design, this::closeAccount);
+        account.getView().setPadding(lastInsetLeft, lastInsetTop, lastInsetRight, lastInsetBottom);
+        studio.getView().setVisibility(View.GONE);
+        root.addView(account.getView(), new FrameLayout.LayoutParams(-1, -1));
+        accountBackCallback = new OnBackPressedCallback(true) {
+            @Override public void handleOnBackPressed() {
+                if (account != null) {
+                    if (!account.back()) closeAccount();
+                }
+            }
+        };
+        getOnBackPressedDispatcher().addCallback(this, accountBackCallback);
+        account.open(url);
     }
 
-    private void showWebHidden() {
-        FrameLayout webLayer = findWebLayer();
-        webLayer.setVisibility(View.INVISIBLE);
-        mainView.setVisibility(View.VISIBLE);
-        backFromWeb.setVisibility(View.GONE);
-    }
-
-    private void showMain() {
-        findWebLayer().setVisibility(View.GONE);
-        mainView.setVisibility(View.VISIBLE);
-    }
-
-    private FrameLayout findWebLayer() {
-        for (int i = 0; i < root.getChildCount(); i++) {
-            View v = root.getChildAt(i);
-            if ("webLayer".equals(v.getTag())) return (FrameLayout) v;
+    private void closeAccount() {
+        if (account == null) return;
+        if (accountBackCallback != null) {
+            accountBackCallback.remove();
+            accountBackCallback = null;
         }
-        throw new IllegalStateException("web layer missing");
-    }
-
-    @Override public void onBackPressed() {
-        if (running) {
-            stopBatch(userStopReason());
-            return;
-        }
-        if (checkingLogin) {
-            stopLoginCheck("登录检查已取消。");
-            return;
-        }
-        FrameLayout wl = findWebLayer();
-        if (wl.getVisibility() == View.VISIBLE) {
-            if (webView.canGoBack()) webView.goBack(); else showMain();
-            return;
-        }
-        super.onBackPressed();
+        root.removeView(account.getView());
+        account.destroy();
+        account = null;
+        CookieManager.getInstance().flush();
+        studio.getView().setVisibility(View.VISIBLE);
+        studio.returnFromLogin();
+        if (checkingAfterAccount) startLoginCheck();
+        checkingAfterAccount = false;
     }
 
     @Override protected void onDestroy() {
         if (running) stopBatch("页面已关闭；已提交但未核验的作品需要手动核对。");
         persistState();
         activityAlive = false;
+        if (account != null) account.destroy();
+        studio.destroy();
+        closeTaskPort();
+        bridgeIo.shutdown();
         if (recovery != null && storageOwner != null) recovery.retireOwner(storageOwner);
         checkingLogin = false;
         batchCsrf = "";
@@ -1175,12 +1252,15 @@ public class MainActivity extends Activity {
         handler.removeCallbacksAndMessages(null);
         fileIo.shutdown();
         stateIo.shutdown();
-        if (webView != null) webView.destroy();
+        if (webView != null) {
+            taskLayer.removeView(webView);
+            webView.destroy();
+        }
         super.onDestroy();
     }
 
     private class JsBridge {
-        @JavascriptInterface public boolean submitted(String token, String idsJson) {
+        boolean submitted(String token, String idsJson) {
             // Bridge private-file I/O runs outside taskLock; the directory monitor never covers provider I/O.
             List<String> ids = new ArrayList<>();
             final RecoveryStore.Snapshot snapshot;
@@ -1211,7 +1291,7 @@ public class MainActivity extends Activity {
             } catch (Exception e) { return false; }
         }
 
-        @JavascriptInterface public void event(String token, String state, String detail) {
+        void event(String token, String state, String detail) {
             runOnUiThread(() -> {
                 if (!running || !batchQueueActive || !Long.toString(taskToken).equals(token)) return;
                 if ("done".equals(state)) finishBatch();
@@ -1219,7 +1299,7 @@ public class MainActivity extends Activity {
             });
         }
 
-        @JavascriptInterface public void result(String token, String kind, String id, String json) {
+        void result(String token, String kind, String id, String json) {
             runOnUiThread(() -> {
                 if (!operationActive()) return;
                 long received;
@@ -1240,19 +1320,18 @@ public class MainActivity extends Activity {
                         JSONObject value = new JSONObject(json);
                         if ("ok".equals(value.optString("state"))) {
                             String uid = value.optString("userId", "");
-                            loginStatus.setText(uid.isEmpty() ? "● 登录状态：已登录" : "● 已登录：Pixiv 用户 " + uid);
+                            setLoginStatus(uid.isEmpty() ? "已登录 Pixiv" : "已登录 · Pixiv 用户 " + uid);
                             appendLog(uid.isEmpty() ? "登录检查成功：会话有效。" : "登录检查成功：Pixiv 用户 " + uid + "。");
                         } else {
-                            loginStatus.setText("● 登录状态：未登录或检查失败");
+                            setLoginStatus("登录状态：未登录或检查失败");
                             appendLog("登录检查失败：" + value.optString("detail", "请先登录 Pixiv"));
                         }
                     } catch (Exception e) {
-                        loginStatus.setText("● 登录状态：检查失败");
+                        setLoginStatus("登录状态：检查失败");
                         appendLog("登录检查返回值无效。");
                     }
                     cancelPending();
-                    showMain();
-                    persistState();
+                        persistState();
                     return;
                 }
 
@@ -1262,18 +1341,18 @@ public class MainActivity extends Activity {
                         if ("ok".equals(value.optString("state"))) {
                             String csrf = value.optString("csrf", "");
                             if (!csrf.matches("^[A-Za-z0-9_-]{20,128}$")) {
-                                loginStatus.setText("● 登录状态：会话有效，但令牌失败");
+                                setLoginStatus("登录状态：会话有效，但令牌失败");
                                 stopBatch("登录已确认，但未取得有效收藏安全令牌，当前批次尚未提交。");
                                 return;
                             }
                             String uid = value.optString("userId", "");
-                            loginStatus.setText(uid.isEmpty() ? "● 登录状态：已登录" : "● 已登录：Pixiv 用户 " + uid);
+                            setLoginStatus(uid.isEmpty() ? "已登录 Pixiv" : "已登录 · Pixiv 用户 " + uid);
                             batchCsrf = csrf;
                             appendLog("登录会话与收藏安全令牌均已取得，"
                                     + (batchRemove ? "开始每组最多 5 条取消并核验。" : "开始快速队列并逐个核验。"));
                             if (!paused) processNext();
                         } else {
-                            loginStatus.setText("● 登录状态：未登录或检查失败");
+                            setLoginStatus("登录状态：未登录或检查失败");
                             stopBatch(value.optString("detail", "请先登录 Pixiv"));
                         }
                     } catch (Exception e) {
@@ -1286,61 +1365,8 @@ public class MainActivity extends Activity {
         }
     }
 
-    private TextView text(String s, int sp, boolean bold) {
-        TextView v = new TextView(this);
-        v.setText(s);
-        v.setTextSize(sp);
-        v.setTextColor(Color.rgb(48, 37, 27));
-        if (bold) v.setTypeface(null, android.graphics.Typeface.BOLD);
-        return v;
-    }
-
-    private Button button(String s) {
-        Button b = new Button(this);
-        b.setText(s);
-        b.setTextSize(14);
-        b.setAllCaps(false);
-        b.setPadding(dp(8), 0, dp(8), 0);
-        return b;
-    }
-
-    private LinearLayout row() {
-        LinearLayout l = new LinearLayout(this);
-        l.setOrientation(LinearLayout.HORIZONTAL);
-        return l;
-    }
-
-    private LinearLayout panel(LinearLayout parent) {
-        LinearLayout panel = new LinearLayout(this);
-        panel.setOrientation(LinearLayout.VERTICAL);
-        panel.setPadding(dp(14), dp(14), dp(14), dp(14));
-        panel.setBackground(surface(Color.argb(205, 255, 249, 240), 16));
-        add(parent, panel, 0, 0, 0, 14);
-        return panel;
-    }
-
-    private GradientDrawable surface(int color, int radius) {
-        GradientDrawable background = new GradientDrawable();
-        background.setColor(color);
-        background.setCornerRadius(dp(radius));
-        background.setStroke(dp(1), Color.argb(180, 243, 224, 197));
-        return background;
-    }
-
-    private LinearLayout.LayoutParams weight() {
-        return new LinearLayout.LayoutParams(0, dp(48), 1f);
-    }
-
-    private LinearLayout.LayoutParams weightWithLeft() {
-        LinearLayout.LayoutParams p = weight();
-        p.leftMargin = dp(6);
-        return p;
-    }
-
-    private void add(LinearLayout box, View v, int l, int t, int r, int b) {
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        p.setMargins(dp(l), dp(t), dp(r), dp(b));
-        box.addView(v, p);
+    private Button button(String title) {
+        return design.button(title, false, null);
     }
 
     private int dp(int n) {
